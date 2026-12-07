@@ -160,7 +160,16 @@ def register_cortex_tools(
         entries = store.query_log(limit=limit, source=source, decision=decision)
         metrics = {
             name: store.get_meta(f"metric:{name}", 0)
-            for name in ("discard", "log", "escalate", "escalation_delivered", "escalation_fallback")
+            for name in (
+                "discard",
+                "log",
+                "escalate",
+                "dedup_suppressed",
+                "escalation_delivered",
+                "escalation_fallback",
+                "escalation_silent",
+                "escalation_investigate_silent",
+            )
         }
         return _json_ok({"events": entries, "count": len(entries), "metrics": metrics})
 
@@ -239,6 +248,17 @@ def register_cortex_tools(
                             "force_escalate_regex": {"type": "string"},
                             "auto_investigate": {"type": "boolean"},
                             "enabled": {"type": "boolean"},
+                            "dedup_window_seconds": {"type": "integer"},
+                            "dedup_mode": {"type": "string", "enum": ["digest", "numeric_delta"]},
+                            "dedup_field": {"type": "string"},
+                            "dedup_delta": {"type": "number"},
+                            "dedup_key_field": {"type": "string"},
+                            "dedup_ignore_fields": {"type": "array", "items": {"type": "string"}},
+                            "dedup_bypass_force_regex": {"type": "boolean"},
+                            "escalation_mode": {
+                                "type": "string",
+                                "enum": ["notify", "silent", "investigate_silent"],
+                            },
                         },
                     },
                 },

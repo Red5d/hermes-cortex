@@ -247,6 +247,104 @@ class TestToolsAndPluginIntegration(unittest.TestCase):
         )
         self.assertTrue(res["ok"], res)
 
+    def test_daemon_numeric_delta_dedup_and_silent_modes(self) -> None:
+        ctx = _FakeCtx({"shared_state_dir": str(self.root / "shared")}, profile_name="herald")
+        store = CortexStore(self.root / "shared" / "cortex.db")
+        store.set_meta("last_active_origin", {"platform": "ntfy", "chat_id": "alerts"})
+        store.upsert_rule(
+            rule_id="r_mem",
+            name="Docker Mem",
+            source="docker_mem",
+            condition="mem > 80%",
+            severity="medium",
+            cooldown_seconds=0,
+            dedup_window_seconds=1800,
+            dedup_mode="numeric_delta",
+            dedup_field="output.mem_pct",
+            dedup_delta=5.0,
+            dedup_key_field="output.container",
+        )
+        client = DecisionClient(backend="local_head", local_handler=lambda _p, _c: "escalate")
+        runtime = CortexRuntime(
+            ctx=ctx,
+            store=store,
+            decision_client=client,
+            probes_dir=self.root / "shared" / "probes",
+            lock_path=self.root / "shared" / "daemon.lock",
+            listen_port=0,
+        )
+
+        # 1st alert -> 81.2% escalates
+        asyncio.run(
+            runtime.handle_event(
+                CortexEvent(source="docker_mem", payload={"output": {"container": "api", "mem_pct": 81.2}}, ts=1000.0)
+            )
+        )
+        self.assertEqual(len(ctx.injected), 1)
+
+        # 2nd alert -> 81.8% (< 5.0 delta) downgraded to log, 0 inject_message
+        asyncio.run(
+            runtime.handle_event(
+                CortexEvent(source="docker_mem", payload={"output": {"container": "api", "mem_pct": 81.8}}, ts=1100.0)
+            )
+        )
+        self.assertEqual(len(ctx.injected), 1)
+        sup_logs = store.query_log(decision="log")
+        self.assertEqual(len(sup_logs), 1)
+        self.assertEqual(sup_logs[0]["metadata"]["via"], "dedup_suppressed")
+
+        # 3rd alert -> 87.5% (>= 5.0 delta) escalates
+        asyncio.run(
+            runtime.handle_event(
+                CortexEvent(source="docker_mem", payload={"output": {"container": "api", "mem_pct": 87.5}}, ts=1200.0)
+            )
+        )
+        self.assertEqual(len(ctx.injected), 2)
+
+        # escalation_mode="silent" -> 0 inject_message, recorded in event_log
+        store.upsert_rule(
+            rule_id="r_silent",
+            name="Silent Audit",
+            source="audit_src",
+            condition="audit",
+            cooldown_seconds=0,
+            escalation_mode="silent",
+        )
+        asyncio.run(runtime.handle_event(CortexEvent(source="audit_src", payload="event", ts=1300.0)))
+        self.assertEqual(len(ctx.injected), 2)
+        self.assertEqual(store.get_meta("metric:escalation_silent"), 1)
+
+        # escalation_mode="investigate_silent" -> 0 inject_message, invokes Kanban as analyst
+        store.upsert_rule(
+            rule_id="r_inv",
+            name="Silent Investigate",
+            source="inv_src",
+            condition="weird",
+            cooldown_seconds=0,
+            escalation_mode="investigate_silent",
+        )
+        captured_argv: list[tuple] = []
+
+        class _FakeProc:
+            returncode = 0
+
+            async def communicate(self):
+                return b"created\n", b""
+
+        async def fake_exec(*args, **_kw):
+            captured_argv.append(args)
+            return _FakeProc()
+
+        with patch("shutil.which", return_value="/usr/local/bin/hermes"), patch(
+            "asyncio.create_subprocess_exec", side_effect=fake_exec
+        ):
+            asyncio.run(runtime.handle_event(CortexEvent(source="inv_src", payload="anomaly", ts=1400.0)))
+
+        self.assertEqual(len(ctx.injected), 2)
+        self.assertEqual(len(captured_argv), 1)
+        self.assertIn("analyst", captured_argv[0])
+        self.assertIn("SILENT INVESTIGATION MODE", captured_argv[0][-1])
+
 
 if __name__ == "__main__":
     unittest.main()

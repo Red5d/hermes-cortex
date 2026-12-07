@@ -120,6 +120,28 @@ class TestRulesTriage(unittest.TestCase):
         self.assertEqual(out2.action, "escalate")
         self.assertEqual(out2.via, "force_escalate_regex")
 
+    def test_discard_does_not_consume_cooldown_and_alert_has_silent_hint(self) -> None:
+        self.store.upsert_rule(
+            rule_id="r_cd",
+            name="Service err",
+            source="svc",
+            condition="error",
+            severity="high",
+            cooldown_seconds=300,
+        )
+
+        def decide(prompt: str, _choices: tuple[str, ...]) -> str:
+            return "escalate" if "FATAL" in prompt else "discard"
+
+        client = DecisionClient(backend="local_head", local_handler=decide)
+        out1 = asyncio.run(evaluate_event(CortexEvent(source="svc", payload="ok", ts=100.0), self.store, client))
+        self.assertEqual(out1.action, "discard")
+
+        # Real error 10s later is NOT blocked by earlier discard
+        out2 = asyncio.run(evaluate_event(CortexEvent(source="svc", payload="FATAL crash", ts=110.0), self.store, client))
+        self.assertEqual(out2.action, "escalate")
+        self.assertIn("ONLY [SILENT]", format_escalation_alert(out2))
+
 
 if __name__ == "__main__":
     unittest.main()

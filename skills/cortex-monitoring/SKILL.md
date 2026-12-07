@@ -24,4 +24,6 @@ version: 0.1.0
 4. **Register a System 1 rule:** `cortex_manage_rules(action="add", rule={"id": "...", "name": "...", "source": "...", "condition": "...", "severity": "low|medium|high", "cooldown_seconds": 300, "force_escalate_regex": "..."})`.
    - Write `condition` as a crisp, unambiguous predicate for the System 1 decision model (`discard | log | escalate`).
    - Use `force_escalate_regex` for critical patterns (e.g. OOM, panic, disk full) that must never be suppressed.
+   - **Prevent repeated-alert noise:** Set `dedup_window_seconds` (e.g. `1800`) with `dedup_mode: "digest"` (or `dedup_mode: "numeric_delta"`, `dedup_field: "output.mem_pct"`, `dedup_delta: 5.0`, and optional `dedup_key_field: "output.container"`). Unchanged repeats downgrade to `log` (`via="dedup_suppressed"`).
+   - **Silent options:** Set `escalation_mode: "notify"` (default, with `[SILENT]` escape hatch), `"silent"` (audit-only in `event_log`, 0 System 2 tokens), or `"investigate_silent"` (quiet background `analyst` Kanban investigation without waking `herald`).
 5. **Dry-run verify:** Call `cortex_test_event(source="...", payload=...)` with both a benign sample and an alert sample to confirm expected classification before finishing.

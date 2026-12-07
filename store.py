@@ -7,7 +7,7 @@ import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -33,6 +33,14 @@ class RuleRecord:
     auto_investigate: bool
     enabled: bool
     updated_at: float
+    dedup_window_seconds: int = 0
+    dedup_mode: str = "digest"
+    dedup_field: Optional[str] = None
+    dedup_delta: float = 0.0
+    dedup_key_field: Optional[str] = None
+    dedup_ignore_fields: list[str] = field(default_factory=list)
+    dedup_bypass_force_regex: bool = True
+    escalation_mode: str = "notify"
 
 
 def _json_dumps(value: Any) -> str:
@@ -81,7 +89,23 @@ class CortexStore:
                     force_escalate_regex TEXT,
                     auto_investigate INTEGER NOT NULL DEFAULT 0,
                     enabled INTEGER NOT NULL DEFAULT 1,
-                    updated_at REAL NOT NULL
+                    updated_at REAL NOT NULL,
+                    dedup_window_seconds INTEGER NOT NULL DEFAULT 0,
+                    dedup_mode TEXT NOT NULL DEFAULT 'digest',
+                    dedup_field TEXT,
+                    dedup_delta REAL NOT NULL DEFAULT 0.0,
+                    dedup_key_field TEXT,
+                    dedup_ignore_fields_json TEXT NOT NULL DEFAULT '[]',
+                    dedup_bypass_force_regex INTEGER NOT NULL DEFAULT 1,
+                    escalation_mode TEXT NOT NULL DEFAULT 'notify'
+                );
+
+                CREATE TABLE IF NOT EXISTS escalation_dedup (
+                    dedup_key TEXT PRIMARY KEY,
+                    last_escalated_at REAL NOT NULL,
+                    last_digest TEXT NOT NULL,
+                    last_numeric_value REAL,
+                    suppressed_count INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS event_log (
@@ -109,6 +133,22 @@ class CortexStore:
                 );
                 """
             )
+            existing_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(rules)").fetchall()
+            }
+            migrations = (
+                ("dedup_window_seconds", "INTEGER NOT NULL DEFAULT 0"),
+                ("dedup_mode", "TEXT NOT NULL DEFAULT 'digest'"),
+                ("dedup_field", "TEXT"),
+                ("dedup_delta", "REAL NOT NULL DEFAULT 0.0"),
+                ("dedup_key_field", "TEXT"),
+                ("dedup_ignore_fields_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("dedup_bypass_force_regex", "INTEGER NOT NULL DEFAULT 1"),
+                ("escalation_mode", "TEXT NOT NULL DEFAULT 'notify'"),
+            )
+            for col_name, col_def in migrations:
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE rules ADD COLUMN {col_name} {col_def}")
 
     # ── Watchers ──────────────────────────────────────────────────────────────
 
@@ -254,9 +294,18 @@ class CortexStore:
         force_escalate_regex: Optional[str] = None,
         auto_investigate: bool = False,
         enabled: bool = True,
+        dedup_window_seconds: int = 0,
+        dedup_mode: str = "digest",
+        dedup_field: Optional[str] = None,
+        dedup_delta: float = 0.0,
+        dedup_key_field: Optional[str] = None,
+        dedup_ignore_fields: Optional[list[str]] = None,
+        dedup_bypass_force_regex: bool = True,
+        escalation_mode: str = "notify",
     ) -> RuleRecord:
         rid = (rule_id or "").strip() or f"r_{uuid.uuid4().hex[:10]}"
         now = time.time()
+        ignore_list = [str(x) for x in (dedup_ignore_fields or [])]
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -264,9 +313,12 @@ class CortexStore:
                     """
                     INSERT INTO rules (
                         id, name, source, condition, severity, cooldown_seconds,
-                        force_escalate_regex, auto_investigate, enabled, updated_at
+                        force_escalate_regex, auto_investigate, enabled, updated_at,
+                        dedup_window_seconds, dedup_mode, dedup_field, dedup_delta,
+                        dedup_key_field, dedup_ignore_fields_json, dedup_bypass_force_regex,
+                        escalation_mode
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         name=excluded.name,
                         source=excluded.source,
@@ -276,7 +328,15 @@ class CortexStore:
                         force_escalate_regex=excluded.force_escalate_regex,
                         auto_investigate=excluded.auto_investigate,
                         enabled=excluded.enabled,
-                        updated_at=excluded.updated_at
+                        updated_at=excluded.updated_at,
+                        dedup_window_seconds=excluded.dedup_window_seconds,
+                        dedup_mode=excluded.dedup_mode,
+                        dedup_field=excluded.dedup_field,
+                        dedup_delta=excluded.dedup_delta,
+                        dedup_key_field=excluded.dedup_key_field,
+                        dedup_ignore_fields_json=excluded.dedup_ignore_fields_json,
+                        dedup_bypass_force_regex=excluded.dedup_bypass_force_regex,
+                        escalation_mode=excluded.escalation_mode
                     """,
                     (
                         rid,
@@ -289,6 +349,14 @@ class CortexStore:
                         1 if auto_investigate else 0,
                         1 if enabled else 0,
                         now,
+                        int(dedup_window_seconds),
+                        str(dedup_mode),
+                        dedup_field,
+                        float(dedup_delta),
+                        dedup_key_field,
+                        _json_dumps(ignore_list),
+                        1 if dedup_bypass_force_regex else 0,
+                        str(escalation_mode),
                     ),
                 )
                 conn.execute("COMMIT")
@@ -306,6 +374,14 @@ class CortexStore:
             auto_investigate=bool(auto_investigate),
             enabled=bool(enabled),
             updated_at=now,
+            dedup_window_seconds=int(dedup_window_seconds),
+            dedup_mode=str(dedup_mode),
+            dedup_field=dedup_field,
+            dedup_delta=float(dedup_delta),
+            dedup_key_field=dedup_key_field,
+            dedup_ignore_fields=ignore_list,
+            dedup_bypass_force_regex=bool(dedup_bypass_force_regex),
+            escalation_mode=str(escalation_mode),
         )
 
     def get_rule(self, rule_id: str) -> Optional[RuleRecord]:
@@ -356,6 +432,14 @@ class CortexStore:
                     auto_investigate=rec.auto_investigate,
                     enabled=new_enabled,
                     updated_at=now,
+                    dedup_window_seconds=rec.dedup_window_seconds,
+                    dedup_mode=rec.dedup_mode,
+                    dedup_field=rec.dedup_field,
+                    dedup_delta=rec.dedup_delta,
+                    dedup_key_field=rec.dedup_key_field,
+                    dedup_ignore_fields=rec.dedup_ignore_fields,
+                    dedup_bypass_force_regex=rec.dedup_bypass_force_regex,
+                    escalation_mode=rec.escalation_mode,
                 )
             except Exception:
                 conn.execute("ROLLBACK")
@@ -368,6 +452,12 @@ class CortexStore:
 
     @staticmethod
     def _row_to_rule(row: sqlite3.Row) -> RuleRecord:
+        keys = set(row.keys())
+        ignore_raw = row["dedup_ignore_fields_json"] if "dedup_ignore_fields_json" in keys else "[]"
+        try:
+            ignore_fields = [str(x) for x in json.loads(ignore_raw or "[]")]
+        except (TypeError, ValueError):
+            ignore_fields = []
         return RuleRecord(
             id=row["id"],
             name=row["name"],
@@ -379,9 +469,112 @@ class CortexStore:
             auto_investigate=bool(row["auto_investigate"]),
             enabled=bool(row["enabled"]),
             updated_at=float(row["updated_at"]),
+            dedup_window_seconds=int(row["dedup_window_seconds"]) if "dedup_window_seconds" in keys else 0,
+            dedup_mode=str(row["dedup_mode"]) if "dedup_mode" in keys else "digest",
+            dedup_field=row["dedup_field"] if "dedup_field" in keys else None,
+            dedup_delta=float(row["dedup_delta"]) if "dedup_delta" in keys else 0.0,
+            dedup_key_field=row["dedup_key_field"] if "dedup_key_field" in keys else None,
+            dedup_ignore_fields=ignore_fields,
+            dedup_bypass_force_regex=bool(row["dedup_bypass_force_regex"]) if "dedup_bypass_force_regex" in keys else True,
+            escalation_mode=str(row["escalation_mode"]) if "escalation_mode" in keys else "notify",
         )
 
-    # ── Cooldowns, Event Log & Metadata ───────────────────────────────────────
+    # ── Cooldowns, Escalation Dedup, Event Log & Metadata ─────────────────────
+
+    def is_in_cooldown(
+        self, rule_id: str, source: str, cooldown_seconds: int, *, now: Optional[float] = None
+    ) -> bool:
+        """Return True if rule+source is currently within cooldown_seconds."""
+        if cooldown_seconds <= 0:
+            return False
+        ts = time.time() if now is None else float(now)
+        key = f"{rule_id}::{source}"
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT last_fired_at FROM cooldowns WHERE rule_key = ?", (key,)
+            ).fetchone()
+        return bool(row and (ts - float(row["last_fired_at"])) < cooldown_seconds)
+
+    def touch_cooldown(self, rule_id: str, source: str, *, now: Optional[float] = None) -> None:
+        """Record that rule+source fired at `now`."""
+        ts = time.time() if now is None else float(now)
+        key = f"{rule_id}::{source}"
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO cooldowns (rule_key, last_fired_at)
+                    VALUES (?, ?)
+                    ON CONFLICT(rule_key) DO UPDATE SET last_fired_at=excluded.last_fired_at
+                    """,
+                    (key, ts),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def check_and_record_escalation_dedup(
+        self,
+        *,
+        rule: RuleRecord,
+        source: str,
+        digest: str,
+        numeric_value: Optional[float],
+        entity_key: str = "",
+        now: Optional[float] = None,
+    ) -> tuple[bool, int]:
+        """Return (should_escalate, suppressed_count). Updates anchor only when escalating."""
+        if rule.dedup_window_seconds <= 0:
+            return True, 0
+        ts = time.time() if now is None else float(now)
+        key = f"{rule.id}::{source}::{entity_key}"
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT last_escalated_at, last_digest, last_numeric_value, suppressed_count "
+                    "FROM escalation_dedup WHERE dedup_key = ?",
+                    (key,),
+                ).fetchone()
+                if row and (ts - float(row["last_escalated_at"])) < rule.dedup_window_seconds:
+                    if (
+                        rule.dedup_mode == "numeric_delta"
+                        and numeric_value is not None
+                        and row["last_numeric_value"] is not None
+                    ):
+                        unchanged = abs(numeric_value - float(row["last_numeric_value"])) < rule.dedup_delta
+                    else:
+                        unchanged = digest == row["last_digest"]
+                    if unchanged:
+                        new_suppressed = int(row["suppressed_count"]) + 1
+                        conn.execute(
+                            "UPDATE escalation_dedup SET suppressed_count = ? WHERE dedup_key = ?",
+                            (new_suppressed, key),
+                        )
+                        conn.execute("COMMIT")
+                        return False, new_suppressed
+                prev_suppressed = int(row["suppressed_count"]) if row else 0
+                conn.execute(
+                    """
+                    INSERT INTO escalation_dedup (
+                        dedup_key, last_escalated_at, last_digest, last_numeric_value, suppressed_count
+                    )
+                    VALUES (?, ?, ?, ?, 0)
+                    ON CONFLICT(dedup_key) DO UPDATE SET
+                        last_escalated_at=excluded.last_escalated_at,
+                        last_digest=excluded.last_digest,
+                        last_numeric_value=excluded.last_numeric_value,
+                        suppressed_count=0
+                    """,
+                    (key, ts, digest, numeric_value),
+                )
+                conn.execute("COMMIT")
+                return True, prev_suppressed
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
 
     def try_acquire_cooldown(
         self, rule_id: str, source: str, cooldown_seconds: int, *, now: Optional[float] = None

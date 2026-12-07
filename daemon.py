@@ -232,10 +232,17 @@ class CortexRuntime:
         )
 
         if outcome.action == "escalate":
+            mode = getattr(outcome, "escalation_mode", "notify") or "notify"
+            if mode == "silent":
+                self.store.increment_metric("escalation_silent", 1)
+                return
+            if mode == "investigate_silent":
+                self.store.increment_metric("escalation_investigate_silent", 1)
+                await self._deliver_investigate_silent(outcome)
+                return
             await self._deliver_escalation(outcome)
 
-    async def _deliver_escalation(self, outcome: Any) -> None:
-        alert_text = format_escalation_alert(outcome)
+    def _resolve_escalation_targets(self) -> list[Optional[dict[str, Any]]]:
         targets: list[Optional[dict[str, Any]]] = []
         last_origin = self.store.get_meta("last_active_origin")
         if isinstance(last_origin, dict) and last_origin.get("platform"):
@@ -245,6 +252,30 @@ class CortexRuntime:
                 targets.append(origin)
         if not targets:
             targets.append(None)
+        return targets
+
+    async def _deliver_investigate_silent(self, outcome: Any) -> None:
+        alert_text = format_escalation_alert(outcome)
+        targets = [t for t in self._resolve_escalation_targets() if isinstance(t, dict)]
+        target_hint = ""
+        if targets:
+            t0 = targets[0]
+            target_hint = (
+                f"\n\n[SILENT INVESTIGATION MODE]\n"
+                f"Investigate quietly. Do NOT notify the user if the condition has cleared or is benign. "
+                f"Only if you confirm an actionable incident, send a concise summary to "
+                f"platform={t0.get('platform')!r}, chat_id={t0.get('chat_id')!r}."
+            )
+        else:
+            target_hint = (
+                "\n\n[SILENT INVESTIGATION MODE]\n"
+                "Investigate quietly and record findings in your completion summary."
+            )
+        await self._create_kanban_fallback(outcome, alert_text + target_hint, force_analyst=True)
+
+    async def _deliver_escalation(self, outcome: Any) -> None:
+        alert_text = format_escalation_alert(outcome)
+        targets = self._resolve_escalation_targets()
 
         delivered = False
         for origin in targets:
@@ -263,12 +294,14 @@ class CortexRuntime:
         if self.kanban_fallback:
             await self._create_kanban_fallback(outcome, alert_text)
 
-    async def _create_kanban_fallback(self, outcome: Any, alert_text: str) -> None:
+    async def _create_kanban_fallback(
+        self, outcome: Any, alert_text: str, *, force_analyst: bool = False
+    ) -> None:
         hermes_bin = shutil.which("hermes")
         if not hermes_bin:
             logger.info("Kanban fallback skipped: 'hermes' binary not found on PATH")
             return
-        assignee = "analyst" if outcome.auto_investigate else self.kanban_assignee
+        assignee = "analyst" if (force_analyst or outcome.auto_investigate) else self.kanban_assignee
         title = f"[Cortex] {outcome.severity.upper()}: {outcome.winning_rule_name} ({outcome.source})"
         env = dict(os.environ)
         try:
